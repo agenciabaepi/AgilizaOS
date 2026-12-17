@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getEmpresaIdForUser, getSessionUserId } from '@/lib/api/routeAuthEmpresa';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { assertFiscalAccess } from '@/modules/fiscal';
+import { assertFiscalAccess, processarPendenciasNfse } from '@/modules/fiscal';
 
 export async function GET(req: NextRequest) {
   try {
@@ -18,6 +18,8 @@ export async function GET(req: NextRequest) {
     const status = url.searchParams.get('status');
 
     const admin = getSupabaseAdmin();
+    // Ao abrir a lista, finaliza notas/cancelamentos que ficaram pendentes
+    await processarPendenciasNfse(admin, empresaId);
     let query = admin
       .from('fiscal_nfse')
       .select(

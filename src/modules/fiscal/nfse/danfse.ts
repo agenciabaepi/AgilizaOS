@@ -4,6 +4,7 @@ import PDFDocument from 'pdfkit';
 import QRCode from 'qrcode';
 import type { NFSe } from 'open-nfse';
 import { Ambiente } from 'open-nfse';
+import { anoBr, fmtDataBr, fmtDataHoraBr } from './datas';
 
 /** DANFSe v2.0 — leiaute NT 008/2026 (Anexo I). */
 const PAGE_W = 595.28;
@@ -116,24 +117,9 @@ function percent(n: number | undefined | null): string {
   }).format(n)}%`;
 }
 
-function fmtDate(d: Date | undefined | null): string {
-  if (!d || Number.isNaN(d.getTime())) return '—';
-  const dd = String(d.getDate()).padStart(2, '0');
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const yyyy = d.getFullYear();
-  return `${dd}/${mm}/${yyyy}`;
-}
-
-function fmtDateTime(d: Date | undefined | null): string {
-  if (!d || Number.isNaN(d.getTime())) return '—';
-  const dd = String(d.getDate()).padStart(2, '0');
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const yyyy = d.getFullYear();
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  return `${dd}/${mm}/${yyyy} ${hh}:${mi}:${ss}`;
-}
+// Datas sempre no horário de Brasília (o servidor roda em UTC).
+const fmtDate = fmtDataBr;
+const fmtDateTime = fmtDataHoraBr;
 
 function digitoDoc(id: Record<string, string> | undefined): string {
   if (!id) return '—';
@@ -789,7 +775,7 @@ export async function gerarDanfseNacional(
       );
       y += pRow1;
       // Linha PIS/COFINS até 2026 (Nota 6)
-      if (dps.dCompet.getFullYear() <= 2026) {
+      if (anoBr(dps.dCompet) <= 2026) {
         cell(
           doc,
           'PIS — Débito Apuração Própria',

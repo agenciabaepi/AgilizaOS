@@ -5,7 +5,12 @@ import {
   getUsuarioForAuth,
 } from '@/lib/api/routeAuthEmpresa';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { assertFiscalAccess, emitirNfseNacional, onlyDigitsDoc } from '@/modules/fiscal';
+import {
+  assertFiscalAccess,
+  emitirNfseNacional,
+  onlyDigitsDoc,
+  processarPendenciasNfse,
+} from '@/modules/fiscal';
 import { extrairNumeroOSDaObservacao } from '@/utils/extrairNumeroOSDaObservacao';
 
 export const runtime = 'nodejs';
@@ -36,6 +41,8 @@ export async function POST(req: NextRequest) {
     }
 
     const admin = getSupabaseAdmin();
+    // Resolve pendências antes, para não emitir duplicada de nota já autorizada
+    await processarPendenciasNfse(admin, empresaId);
 
     const { data: venda, error: vendaErr } = await admin
       .from('vendas')

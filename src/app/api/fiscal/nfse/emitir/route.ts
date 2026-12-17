@@ -5,7 +5,11 @@ import {
   getUsuarioForAuth,
 } from '@/lib/api/routeAuthEmpresa';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { assertFiscalAccess, emitirNfseNacional } from '@/modules/fiscal';
+import {
+  assertFiscalAccess,
+  emitirNfseNacional,
+  processarPendenciasNfse,
+} from '@/modules/fiscal';
 
 export async function POST(req: NextRequest) {
   try {
@@ -22,6 +26,7 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
 
     const admin = getSupabaseAdmin();
+    await processarPendenciasNfse(admin, empresaId);
     const result = await emitirNfseNacional(
       admin,
       empresaId,

@@ -5,7 +5,13 @@ import {
   getUsuarioForAuth,
 } from '@/lib/api/routeAuthEmpresa';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { assertFiscalAccess, emitirNfseNacional, onlyDigitsDoc } from '@/modules/fiscal';
+import {
+  assertFiscalAccess,
+  emitirNfseNacional,
+  onlyDigitsDoc,
+  processarPendenciasNfse,
+} from '@/modules/fiscal';
+import { extrairNumeroOSDaObservacao } from '@/utils/extrairNumeroOSDaObservacao';
 
 function digits(doc: string | null | undefined): string {
   return onlyDigitsDoc(String(doc || ''));
@@ -32,6 +38,10 @@ export async function POST(req: NextRequest) {
     }
 
     const admin = getSupabaseAdmin();
+
+    // Resolve pendências antes: uma nota que "falhou" por timeout pode ter sido
+    // autorizada — sem isso, o novo clique emitiria uma duplicada.
+    await processarPendenciasNfse(admin, empresaId);
 
     const { data: jaEmitida } = await admin
       .from('fiscal_nfse')
@@ -175,14 +185,18 @@ export async function POST(req: NextRequest) {
       if (!vendaOk) vendaId = undefined;
     }
     if (!vendaId && ordem.numero_os != null) {
-      const { data: vendaRow } = await admin
+      // O ilike "%O.S. #1%" também casa "O.S. #12", "#105"…: busca os
+      // candidatos e confere o número exato extraído da observação.
+      const { data: candidatas } = await admin
         .from('vendas')
-        .select('id')
+        .select('id, observacoes')
         .eq('empresa_id', empresaId)
         .ilike('observacoes', `%O.S. #${ordem.numero_os}%`)
         .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
+        .limit(20);
+      const vendaRow = (candidatas ?? []).find(
+        (v) => extrairNumeroOSDaObservacao(v.observacoes) === String(ordem.numero_os)
+      );
       if (vendaRow?.id) vendaId = vendaRow.id;
     }
 
