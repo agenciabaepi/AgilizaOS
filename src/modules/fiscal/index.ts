@@ -14,6 +14,8 @@ export { createFiscalNfseClient, mapAmbiente, mapOpcaoSimples } from './nfse/cli
 export { emitirNfseNacional } from './nfse/emitir';
 export type { EmitirNfseResult } from './nfse/emitir';
 export { cancelarNfseNacional } from './nfse/cancelar';
+export { processarPendenciasNfse } from './nfse/pendentes';
+export type { ResumoPendencias } from './nfse/pendentes';
 export type { CancelarNfseResult } from './nfse/cancelar';
 export { cancelarNfeOuNfce } from './sefaz/cancelarNfe';
 export type { CancelarNfeResult } from './sefaz/cancelarNfe';

@@ -17,6 +17,7 @@ import {
   sepLine,
   type CupomLogo,
 } from '../cupom-termico';
+import { fmtDataBr, fmtDataHoraBr } from './datas';
 
 function digitoDoc(id: Record<string, string> | undefined): string {
   if (!id) return '—';
@@ -27,24 +28,9 @@ function digitoDoc(id: Record<string, string> | undefined): string {
   return '—';
 }
 
-function fmtDateTime(d: Date | undefined | null): string {
-  if (!d || Number.isNaN(d.getTime())) return '—';
-  const dd = String(d.getDate()).padStart(2, '0');
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const yyyy = d.getFullYear();
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  return `${dd}/${mm}/${yyyy} ${hh}:${mi}:${ss}`;
-}
-
-function fmtDate(d: Date | undefined | null): string {
-  if (!d || Number.isNaN(d.getTime())) return '—';
-  const dd = String(d.getDate()).padStart(2, '0');
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const yyyy = d.getFullYear();
-  return `${dd}/${mm}/${yyyy}`;
-}
+// Datas sempre no horário de Brasília (o servidor roda em UTC).
+const fmtDateTime = fmtDataHoraBr;
+const fmtDate = fmtDataBr;
 
 /**
  * Cupom fiscal térmico 80mm da NFS-e (DANFSe simplificado para impressora de bobina).

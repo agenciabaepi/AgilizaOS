@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { TipoAmbiente } from 'open-nfse';
 import { getEmpresaIdForUser, getSessionUserId } from '@/lib/api/routeAuthEmpresa';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { assertFiscalAccess } from '@/modules/fiscal';
@@ -36,10 +37,14 @@ export async function POST(req: NextRequest) {
     try {
       const r = await bundle.client.fetchByChave(chave);
       const xml = r.xmlNfse;
-      const idDps = String(r.idDps || `NFS${chave}`).slice(0, 60);
+      const idDps = String((r as { idDps?: string }).idDps || `NFS${chave}`).slice(0, 60);
       const numero =
         (r as { nfse?: { infNFSe?: { nNFSe?: string } } }).nfse?.infNFSe?.nNFSe ?? null;
-      const tipoAmbiente = Number(r.tipoAmbiente) === 1 ? 1 : 2;
+      // A lib devolve TipoAmbiente ("PRODUCAO" | "HOMOLOGACAO"), não 1/2:
+      // Number("PRODUCAO") dava NaN e toda nota recuperada virava homologação.
+      const amb = r.tipoAmbiente as unknown;
+      const tipoAmbiente =
+        amb === TipoAmbiente.Producao || amb === 'PRODUCAO' || Number(amb) === 1 ? 1 : 2;
       const dhProc = r.dataHoraProcessamento
         ? new Date(r.dataHoraProcessamento).toISOString()
         : new Date().toISOString();
