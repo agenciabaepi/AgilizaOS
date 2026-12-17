@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { ReceitaRejectionError, TipoAmbiente } from 'open-nfse';
+import { ReceitaRejectionError, TipoAmbiente, TipoRetISSQN } from 'open-nfse';
 import type { EmitirNfseInput } from '../types';
 import { onlyDigitsDoc } from '../crypto/certificado';
 import {
@@ -38,6 +38,60 @@ function buildTomadorDocumento(doc: string): { CPF: string } | { CNPJ: string } 
   throw new Error('Documento do tomador deve ser CPF (11) ou CNPJ (14).');
 }
 
+/**
+ * E0008 ("data de emissão posterior ao processamento"): a SEFIN compara o
+ * dhEmi com o próprio relógio. Se o servidor estiver alguns segundos adiantado,
+ * a nota é rejeitada. Recuar uma margem evita isso sem efeito prático.
+ */
+const MARGEM_DH_EMI_MS = 2 * 60 * 1000;
+
+/** Hoje no fuso de Brasília, como YYYY-MM-DD. */
+function hojeBrasilia(): string {
+  return new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+/**
+ * Converte a data de competência (YYYY-MM-DD) num Date ancorado ao meio-dia
+ * de Brasília, para não "voltar um dia" na conversão de fuso.
+ */
+function parseCompetencia(raw?: string): Date | { erro: string } {
+  const hoje = hojeBrasilia();
+  const valor = (raw || '').trim() || hoje;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(valor)) {
+    return { erro: 'Data de competência inválida (use o formato AAAA-MM-DD).' };
+  }
+  if (valor > hoje) {
+    return { erro: 'A data de competência não pode ser futura.' };
+  }
+  const d = new Date(`${valor}T12:00:00-03:00`);
+  if (Number.isNaN(d.getTime())) return { erro: 'Data de competência inválida.' };
+  return d;
+}
+
+type EnderecoTomador = NonNullable<EmitirNfseInput['tomador']['endereco']>;
+
+/** Só envia o endereço quando está completo (a NFS-e exige o código IBGE). */
+function buildEnderecoTomador(e?: EnderecoTomador) {
+  if (!e) return undefined;
+  const codMunicipio = (e.codigoMunicipio || '').replace(/\D/g, '');
+  const cep = (e.cep || '').replace(/\D/g, '');
+  const logradouro = (e.logradouro || '').trim();
+  const numero = (e.numero || '').trim() || 'S/N';
+  const bairro = (e.bairro || '').trim();
+  if (codMunicipio.length !== 7 || cep.length !== 8 || !logradouro || !bairro) {
+    return undefined;
+  }
+  const complemento = (e.complemento || '').trim();
+  return {
+    codMunicipio,
+    cep,
+    logradouro,
+    numero,
+    bairro,
+    ...(complemento ? { complemento } : {}),
+  };
+}
+
 export async function emitirNfseNacional(
   admin: SupabaseClient,
   empresaId: string,
@@ -49,6 +103,18 @@ export async function emitirNfseNacional(
   }
   if (!input.tomador?.documento || !input.tomador?.nome?.trim()) {
     return { ok: false, status: 'erro', message: 'Tomador (documento e nome) é obrigatório.' };
+  }
+  const dCompet = parseCompetencia(input.dataCompetencia);
+  if (!(dCompet instanceof Date)) {
+    return { ok: false, status: 'erro', message: dCompet.erro };
+  }
+  const codMunPrest = (input.codMunicipioPrestacao || '').replace(/\D/g, '');
+  if (codMunPrest && codMunPrest.length !== 7) {
+    return {
+      ok: false,
+      status: 'erro',
+      message: 'Código IBGE do município de prestação deve ter 7 dígitos.',
+    };
   }
 
   const bundle = await createFiscalNfseClient(admin, empresaId);
@@ -77,19 +143,27 @@ export async function emitirNfseNacional(
       vServ: number;
       aliqIss?: number;
       pTotTribSN?: number;
+      tpRetISSQN?: TipoRetISSQN;
     } = {
       vServ: Number(input.valorServico),
     };
+    if (input.issRetido) valores.tpRetISSQN = TipoRetISSQN.RetidoPeloTomador;
     if (aliqIss != null) valores.aliqIss = Number(aliqIss);
     // ME/EPP Simples: totTrib via pTotTribSN; MEI usa indTotTrib automático na lib
     if (config.opcao_simples === 'me_epp' && pTotTribSN != null) {
       valores.pTotTribSN = Number(pTotTribSN);
     }
 
-    const servico: { cTribNac: string; cNBS?: string; descricao: string } = {
+    const servico: {
+      cTribNac: string;
+      cNBS?: string;
+      descricao: string;
+      codMunicipioPrestacao?: string;
+    } = {
       cTribNac,
       descricao,
     };
+    if (codMunPrest) servico.codMunicipioPrestacao = codMunPrest;
     const cNbs = (input.cNbs || config.c_nbs || '').replace(/\D/g, '');
     if (cNbs.length === 9) servico.cNBS = cNbs;
 
@@ -118,12 +192,25 @@ export async function emitirNfseNacional(
         regime: emitenteRegime,
       },
       serie: config.serie_dps || '1',
+      dhEmi: new Date(Date.now() - MARGEM_DH_EMI_MS),
+      dCompet,
       servico,
       valores,
       tomador: {
         documento: buildTomadorDocumento(input.tomador.documento),
         nome: input.tomador.nome.trim(),
-        email: input.tomador.email,
+        ...(input.tomador.inscricaoMunicipal?.trim()
+          ? { inscricaoMunicipal: input.tomador.inscricaoMunicipal.trim() }
+          : {}),
+        ...(input.tomador.email?.trim() ? { email: input.tomador.email.trim() } : {}),
+        ...(() => {
+          const fone = (input.tomador.telefone || '').replace(/\D/g, '');
+          return fone.length >= 10 ? { fone } : {};
+        })(),
+        ...(() => {
+          const endereco = buildEnderecoTomador(input.tomador.endereco);
+          return endereco ? { endereco } : {};
+        })(),
       },
     } as const;
 

@@ -83,9 +83,16 @@ export type EmitirNfseInput = {
   cNbs?: string;
   aliqIss?: number;
   pTotTribSN?: number;
+  /** Data de competência (YYYY-MM-DD). Padrão: hoje (horário de Brasília). */
+  dataCompetencia?: string;
+  /** ISS retido pelo tomador (tpRetISSQN = 2). Padrão: não retido. */
+  issRetido?: boolean;
+  /** Código IBGE (7 dígitos) do município onde o serviço foi prestado. Padrão: município do emitente. */
+  codMunicipioPrestacao?: string;
   tomador: {
     documento: string;
     nome: string;
+    inscricaoMunicipal?: string;
     email?: string;
     telefone?: string;
     endereco?: {
