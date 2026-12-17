@@ -32,9 +32,17 @@ export async function POST(req: NextRequest) {
         cNbs: body.cNbs,
         aliqIss: body.aliqIss != null ? Number(body.aliqIss) : undefined,
         pTotTribSN: body.pTotTribSN != null ? Number(body.pTotTribSN) : undefined,
+        dataCompetencia: body.dataCompetencia ? String(body.dataCompetencia) : undefined,
+        issRetido: Boolean(body.issRetido),
+        codMunicipioPrestacao: body.codMunicipioPrestacao
+          ? String(body.codMunicipioPrestacao)
+          : undefined,
         tomador: {
           documento: String(body.tomador?.documento || ''),
           nome: String(body.tomador?.nome || ''),
+          inscricaoMunicipal: body.tomador?.inscricaoMunicipal
+            ? String(body.tomador.inscricaoMunicipal)
+            : undefined,
           email: body.tomador?.email,
           telefone: body.tomador?.telefone,
           endereco: body.tomador?.endereco,

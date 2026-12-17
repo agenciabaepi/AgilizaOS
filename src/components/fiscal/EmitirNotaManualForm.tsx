@@ -14,6 +14,7 @@ import {
 import AuthGuard from '@/components/AuthGuard';
 import MenuLayout from '@/components/MenuLayout';
 import { Button } from '@/components/Button';
+import { CurrencyInput } from '@/components/CurrencyInput';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/components/Toast';
 import { supabase } from '@/lib/supabaseClient';
@@ -87,6 +88,56 @@ function onlyDigits(v: string) {
   return String(v || '').replace(/\D/g, '');
 }
 
+/**
+ * Quantidade: guarda o texto enquanto a pessoa digita (aceita vírgula e campo
+ * vazio) e só repassa o número válido. Um input type="number" controlado por
+ * Number() voltava para "0" ao apagar e virava "02" ao digitar.
+ */
+export function QuantidadeInput({
+  value,
+  onChange,
+  className,
+}: {
+  value: number;
+  onChange: (q: number) => void;
+  className?: string;
+}) {
+  const [texto, setTexto] = useState(() => (value ? String(value).replace('.', ',') : ''));
+  const [focado, setFocado] = useState(false);
+  const exibido = focado ? texto : value ? String(value).replace('.', ',') : '';
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      value={exibido}
+      onFocus={() => {
+        setTexto(value ? String(value).replace('.', ',') : '');
+        setFocado(true);
+      }}
+      onChange={(e) => {
+        const limpo = e.target.value.replace(/[^\d,.]/g, '').replace('.', ',');
+        setTexto(limpo);
+        const n = Number(limpo.replace(',', '.'));
+        if (Number.isFinite(n) && n > 0) onChange(n);
+      }}
+      onBlur={() => {
+        setFocado(false);
+        const n = Number(texto.replace(',', '.'));
+        if (!Number.isFinite(n) || n <= 0) onChange(1);
+      }}
+      className={className}
+    />
+  );
+}
+
+/** Hoje no fuso de Brasília (YYYY-MM-DD), para a data de competência. */
+function hojeBrasilia() {
+  return new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+const inputCls =
+  'w-full rounded-lg border border-gray-300 dark:border-zinc-600 bg-white dark:bg-zinc-950 px-3 py-2';
+
 function formatMoney(v: number) {
   return v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
@@ -150,6 +201,49 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
   const [cfopPadrao, setCfopPadrao] = useState('');
   const [emitindo, setEmitindo] = useState(false);
 
+  // Campos específicos da NFS-e
+  const [dataCompetencia, setDataCompetencia] = useState(hojeBrasilia());
+  const [cTribNac, setCTribNac] = useState('');
+  const [cNbs, setCNbs] = useState('');
+  const [aliqIss, setAliqIss] = useState('');
+  const [issRetido, setIssRetido] = useState(false);
+  const [codMunPrestacao, setCodMunPrestacao] = useState('');
+  const [inscricaoMunicipal, setInscricaoMunicipal] = useState('');
+  const [codIbge, setCodIbge] = useState('');
+  const [buscandoCep, setBuscandoCep] = useState(false);
+
+  /**
+   * Busca o CEP no ViaCEP para obter o código IBGE do município (obrigatório
+   * para o endereço do tomador sair na NFS-e). Só preenche campos vazios,
+   * a menos que `sobrescrever` seja true.
+   */
+  const buscarCep = useCallback(async (cepRaw: string, sobrescrever = false) => {
+    const c = onlyDigits(cepRaw);
+    if (c.length !== 8) return;
+    setBuscandoCep(true);
+    try {
+      const res = await fetch(`https://viacep.com.br/ws/${c}/json/`);
+      const j = (await res.json()) as {
+        erro?: boolean;
+        logradouro?: string;
+        bairro?: string;
+        localidade?: string;
+        uf?: string;
+        ibge?: string;
+      };
+      if (j.erro) return;
+      if (j.ibge) setCodIbge(j.ibge);
+      setLogradouro((cur) => (j.logradouro && (sobrescrever || !cur.trim()) ? j.logradouro : cur));
+      setBairro((cur) => (j.bairro && (sobrescrever || !cur.trim()) ? j.bairro : cur));
+      setMunicipio((cur) => (j.localidade && (sobrescrever || !cur.trim()) ? j.localidade : cur));
+      setUf((cur) => (j.uf && (sobrescrever || !cur.trim()) ? j.uf : cur));
+    } catch {
+      /* sem internet ou CEP inválido: segue sem o código IBGE */
+    } finally {
+      setBuscandoCep(false);
+    }
+  }, []);
+
   const clienteBoxRef = useRef<HTMLDivElement>(null);
   const prodBoxRef = useRef<HTMLDivElement>(null);
 
@@ -177,6 +271,13 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
           setCfopPadrao(String(cfg.nfce_cfop_padrao || ''));
           if (cfg.descricao_servico_padrao && tipo === 'nfse') {
             setDescricaoServico(String(cfg.descricao_servico_padrao));
+          }
+          if (tipo === 'nfse') {
+            if (cfg.c_trib_nac) setCTribNac(String(cfg.c_trib_nac));
+            if (cfg.c_nbs) setCNbs(String(cfg.c_nbs));
+            if (cfg.aliquota_iss != null && cfg.aliquota_iss !== '') {
+              setAliqIss(String(cfg.aliquota_iss));
+            }
           }
         }
       } catch {
@@ -380,6 +481,8 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
       setUf((src.estado || '').toUpperCase().slice(0, 2));
       setIe(src.inscricao_estadual || '');
       setIndIEDest(mapIeIndicador(src.ie_indicador));
+      setCodIbge('');
+      if (tipo === 'nfse' && src.cep) void buscarCep(src.cep);
     } catch {
       setCep('');
       setLogradouro('');
@@ -409,6 +512,8 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
     setUf('');
     setIe('');
     setIndIEDest('9');
+    setCodIbge('');
+    setInscricaoMunicipal('');
   };
 
   const adicionarProduto = async (p: ProdutoHit) => {
@@ -489,6 +594,18 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
         addToast('error', 'Adicione serviços ou informe o valor.');
         return;
       }
+      if (!dataCompetencia || dataCompetencia > hojeBrasilia()) {
+        addToast('error', 'Informe a data de competência (não pode ser futura).');
+        return;
+      }
+      if (onlyDigits(cTribNac).length !== 6) {
+        addToast('error', 'Informe o código de tributação nacional com 6 dígitos.');
+        return;
+      }
+      if (codMunPrestacao && onlyDigits(codMunPrestacao).length !== 7) {
+        addToast('error', 'Código IBGE do município de prestação deve ter 7 dígitos.');
+        return;
+      }
     } else {
       if (itensOk.length === 0) {
         addToast('error', 'Adicione ao menos um produto/item.');
@@ -524,9 +641,16 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
           body: JSON.stringify({
             valorServico,
             descricao: desc,
+            dataCompetencia,
+            cTribNac: onlyDigits(cTribNac) || undefined,
+            cNbs: onlyDigits(cNbs) || undefined,
+            aliqIss: aliqIss.trim() ? Number(aliqIss.replace(',', '.')) : undefined,
+            issRetido,
+            codMunicipioPrestacao: onlyDigits(codMunPrestacao) || undefined,
             tomador: {
               documento: onlyDigits(documento),
               nome: nome.trim(),
+              inscricaoMunicipal: inscricaoMunicipal.trim() || undefined,
               email: email.trim() || undefined,
               telefone: onlyDigits(telefone) || undefined,
               endereco: {
@@ -534,6 +658,7 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
                 numero: numero.trim() || undefined,
                 complemento: complemento.trim() || undefined,
                 bairro: bairro.trim() || undefined,
+                codigoMunicipio: onlyDigits(codIbge) || undefined,
                 uf: uf.trim() || undefined,
                 cep: onlyDigits(cep) || undefined,
               },
@@ -768,11 +893,19 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
                   Endereço {tipo === 'nfe' ? '(obrigatório na NF-e)' : '(opcional)'}
                 </p>
                 <label className="text-sm sm:col-span-2">
-                  <span className="block mb-1 text-gray-600 dark:text-zinc-400">CEP</span>
+                  <span className="block mb-1 text-gray-600 dark:text-zinc-400">
+                    CEP {buscandoCep ? '· buscando…' : ''}
+                  </span>
                   <input
                     value={cep}
-                    onChange={(e) => setCep(e.target.value)}
-                    className="w-full rounded-lg border border-gray-300 dark:border-zinc-600 bg-white dark:bg-zinc-950 px-3 py-2"
+                    onChange={(e) => {
+                      setCep(e.target.value);
+                      setCodIbge('');
+                    }}
+                    onBlur={() => void buscarCep(cep)}
+                    inputMode="numeric"
+                    placeholder="Preenche o endereço"
+                    className={inputCls}
                   />
                 </label>
                 <label className="text-sm sm:col-span-4">
@@ -824,6 +957,36 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
                     maxLength={2}
                   />
                 </label>
+                {tipo === 'nfse' && (
+                  <>
+                    <label className="text-sm sm:col-span-2">
+                      <span className="block mb-1 text-gray-600 dark:text-zinc-400">
+                        Cód. IBGE da cidade
+                      </span>
+                      <input
+                        value={codIbge}
+                        onChange={(e) => setCodIbge(onlyDigits(e.target.value).slice(0, 7))}
+                        inputMode="numeric"
+                        placeholder="Automático pelo CEP"
+                        className={inputCls}
+                      />
+                    </label>
+                    <label className="text-sm sm:col-span-4">
+                      <span className="block mb-1 text-gray-600 dark:text-zinc-400">
+                        Inscrição municipal do tomador (opcional)
+                      </span>
+                      <input
+                        value={inscricaoMunicipal}
+                        onChange={(e) => setInscricaoMunicipal(e.target.value)}
+                        className={inputCls}
+                      />
+                    </label>
+                    <p className="sm:col-span-6 text-xs text-gray-500">
+                      O endereço só sai na nota quando CEP, rua, bairro e código IBGE
+                      estão preenchidos. Sem ele, a nota é emitida só com nome e CPF/CNPJ.
+                    </p>
+                  </>
+                )}
                 {tipo === 'nfe' && (
                   <>
                     <label className="text-sm sm:col-span-2">
@@ -956,27 +1119,17 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
                         />
                       </td>
                       <td className="px-2 py-1.5">
-                        <input
-                          type="number"
-                          min={0.001}
-                          step="any"
+                        <QuantidadeInput
                           value={item.quantidade}
-                          onChange={(e) =>
-                            atualizarItem(item.key, { quantidade: Number(e.target.value) })
-                          }
-                          className="w-full rounded-md border border-gray-200 dark:border-zinc-700 bg-transparent px-2 py-1.5"
+                          onChange={(q) => atualizarItem(item.key, { quantidade: q })}
+                          className="w-full min-w-[64px] rounded-md border border-gray-200 dark:border-zinc-700 bg-transparent px-2 py-1.5"
                         />
                       </td>
                       <td className="px-2 py-1.5">
-                        <input
-                          type="number"
-                          min={0}
-                          step="0.01"
+                        <CurrencyInput
                           value={item.valorUnitario}
-                          onChange={(e) =>
-                            atualizarItem(item.key, { valorUnitario: Number(e.target.value) })
-                          }
-                          className="w-full rounded-md border border-gray-200 dark:border-zinc-700 bg-transparent px-2 py-1.5"
+                          onValueChange={(v) => atualizarItem(item.key, { valorUnitario: v })}
+                          className="w-full min-w-[96px] rounded-md border border-gray-200 dark:border-zinc-700 bg-transparent px-2 py-1.5 text-right tabular-nums"
                         />
                       </td>
                       {(tipo === 'nfce' || tipo === 'nfe') && (
@@ -1055,6 +1208,89 @@ export default function EmitirNotaManualForm({ tipo }: { tipo: TipoNotaFiscal })
                   }
                 />
               </label>
+            )}
+
+            {tipo === 'nfse' && (
+              <div className="space-y-3 border-t border-gray-100 dark:border-zinc-800 pt-4">
+                <p className="text-xs font-medium text-gray-500">Dados da NFS-e</p>
+                <div className="grid grid-cols-1 sm:grid-cols-6 gap-3">
+                  <label className="text-sm sm:col-span-2">
+                    <span className="block mb-1 text-gray-600 dark:text-zinc-400">
+                      Data de competência *
+                    </span>
+                    <input
+                      type="date"
+                      value={dataCompetencia}
+                      max={hojeBrasilia()}
+                      onChange={(e) => setDataCompetencia(e.target.value)}
+                      className={inputCls}
+                    />
+                    <span className="mt-1 block text-[11px] text-gray-500">
+                      Mês em que o serviço foi prestado. A data de emissão é a de hoje.
+                    </span>
+                  </label>
+                  <label className="text-sm sm:col-span-2">
+                    <span className="block mb-1 text-gray-600 dark:text-zinc-400">
+                      Cód. tributação nacional *
+                    </span>
+                    <input
+                      value={cTribNac}
+                      onChange={(e) => setCTribNac(onlyDigits(e.target.value).slice(0, 6))}
+                      inputMode="numeric"
+                      placeholder="6 dígitos (ex.: 140101)"
+                      className={inputCls}
+                    />
+                  </label>
+                  <label className="text-sm sm:col-span-2">
+                    <span className="block mb-1 text-gray-600 dark:text-zinc-400">
+                      Código NBS (opcional)
+                    </span>
+                    <input
+                      value={cNbs}
+                      onChange={(e) => setCNbs(onlyDigits(e.target.value).slice(0, 9))}
+                      inputMode="numeric"
+                      placeholder="9 dígitos"
+                      className={inputCls}
+                    />
+                  </label>
+                  <label className="text-sm sm:col-span-2">
+                    <span className="block mb-1 text-gray-600 dark:text-zinc-400">
+                      Alíquota ISS (%)
+                    </span>
+                    <input
+                      value={aliqIss}
+                      onChange={(e) => setAliqIss(e.target.value)}
+                      inputMode="decimal"
+                      placeholder="Vazio = definida pelo município"
+                      className={inputCls}
+                    />
+                  </label>
+                  <label className="text-sm sm:col-span-2">
+                    <span className="block mb-1 text-gray-600 dark:text-zinc-400">
+                      Município da prestação (IBGE)
+                    </span>
+                    <input
+                      value={codMunPrestacao}
+                      onChange={(e) =>
+                        setCodMunPrestacao(onlyDigits(e.target.value).slice(0, 7))
+                      }
+                      inputMode="numeric"
+                      placeholder="Vazio = cidade da empresa"
+                      className={inputCls}
+                    />
+                  </label>
+                  <label className="text-sm sm:col-span-2 flex items-center gap-2 pt-6">
+                    <input
+                      type="checkbox"
+                      checked={issRetido}
+                      onChange={(e) => setIssRetido(e.target.checked)}
+                    />
+                    <span className="text-gray-700 dark:text-zinc-300">
+                      ISS retido pelo tomador
+                    </span>
+                  </label>
+                </div>
+              </div>
             )}
 
             {(tipo === 'nfce' || tipo === 'nfe') && (
