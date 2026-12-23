@@ -85,16 +85,7 @@ function labelStatusTecnicoOrdem(os: {
   );
 }
 
-const SUPABASE_IN_CHUNK_SIZE = 150;
 const TAB_TECNICO_PREFIX = 'tecnico:';
-
-function chunkArray<T>(items: T[], size: number): T[][] {
-  const chunks: T[][] = [];
-  for (let i = 0; i < items.length; i += size) {
-    chunks.push(items.slice(i, i + size));
-  }
-  return chunks;
-}
 
 /** Números de página visíveis com janela deslizante (ex.: 3 4 [5] 6 7). */
 function getVisiblePageNumbers(current: number, total: number, maxVisible = 7): number[] {
@@ -192,7 +183,7 @@ interface OrdemTransformada {
   lucroPrevisto?: number;
 }
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
 import { FiRefreshCw, FiPlus, FiSearch, FiFilter, FiUser, FiSmartphone, FiDollarSign, FiClock, FiAlertCircle, FiFileText, FiCheckCircle } from 'react-icons/fi';
@@ -207,7 +198,13 @@ import { useToast } from '@/components/Toast';
 import { Button } from '@/components/Button';
 import { Input } from '@/components/Input';
 import { Select } from '@/components/Select';
-import { useSupabaseRetry } from '@/hooks/useRetry';
+import {
+  carregarContasDeOs,
+  carregarOrdens,
+  carregarUsuarios,
+  carregarUsuariosPorId,
+  carregarVendas,
+} from '@/lib/ordens/carregarListaOs';
 import { OSFullPageSkeleton } from '@/components/OSTableSkeleton';
 import { TECNICOS_OR_FILTER } from '@/lib/tecnicos';
 import {
@@ -218,6 +215,12 @@ import {
 } from '@/lib/garantiaOs';
 import { useEmpresaStatus } from '@/hooks/useEmpresaStatus';
 import { nomesStatusIguais } from '@/lib/statusEmpresa';
+
+/**
+ * Última lista carregada, mantida enquanto o app está aberto: ao voltar para a
+ * página ela aparece na hora e é atualizada em segundo plano.
+ */
+const cacheOrdens = new Map<string, OrdemTransformada[]>();
 
 const getInitials = (nome: string) => {
   if (!nome) return 'US';
@@ -296,23 +299,13 @@ export default function ListaOrdensPage() {
   const empresaId = empresaData?.id;
   const { addToast } = useToast();
   const { status: statusCatalogoOS } = useEmpresaStatus('os');
-  
-  // Debug removido temporariamente
-  
-  const { executeWithRetry, manualRetry, state: retryState } = useSupabaseRetry();
-
-  // Estados dos cards principais
-  const [totalOS, setTotalOS] = useState(0);
-  const [percentualRetornos, setPercentualRetornos] = useState(0);
 
   // Estados da lista
   const [ordens, setOrdens] = useState<OrdemTransformada[]>([]);
-  const [loading, setLoading] = useState(false); // ✅ Começar como false para evitar loops
-  const [loadingOrdens, setLoadingOrdens] = useState(false);
+  const [loadingOrdens, setLoadingOrdens] = useState(false); // nada para mostrar ainda
+  const [atualizando, setAtualizando] = useState(false); // buscando em segundo plano
   const [error, setError] = useState<any>(null);
-  const [lastFetchTime, setLastFetchTime] = useState(0);
-  const [cacheKey, setCacheKey] = useState('');
-  const [loadingTecnicos, setLoadingTecnicos] = useState(false);
+  const requisicaoRef = useRef(0);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [aparelhoFilter, setAparelhoFilter] = useState('');
@@ -479,523 +472,229 @@ export default function ListaOrdensPage() {
     return 'N/A';
   };
 
-  const fetchOrdens = async (forceRefresh = false) => {
-    if (!empresaId || !empresaId.trim()) {
-      setLoading(false);
-      setLoadingOrdens(false);
-      return;
-    }
+  const mapOrdens = (
+    rows: any[],
+    tecnicosDict: Record<string, string>,
+    responsaveisLookup: ReturnType<typeof buildResponsaveisLookup>,
+    vendasDict: Record<string, any>,
+    custosPorOS: Record<string, number>,
+    vendasCarregadas: boolean
+  ): OrdemTransformada[] =>
+    rows.map((item: any) => {
+      const valorFaturado = parseValorMonetarioBR(item.valor_faturado);
+      const vendaOS = vendasDict[item.id];
+      const aparelhoSemConserto = inferirAparelhoSemConsertoOs(item, !!vendaOS);
 
-    // ✅ REFRESH AUTOMÁTICO: Refrescar sessão se houver problemas de conexão
-    try {
-      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-      if (sessionError || !sessionData.session) {
-        await supabase.auth.refreshSession();
+      const entregaCalc = item.data_entrega
+        ? item.data_entrega
+        : estimarDataEntregaDeGarantia(item.vencimento_garantia);
+      const garantiaCalc = resolverVencimentoGarantiaOs({
+        ...item,
+        aparelho_sem_conserto: aparelhoSemConserto,
+      });
+
+      const atendenteId = item.atendente_id || null;
+      const responsavelInfo = resolveResponsavel(responsaveisLookup, atendenteId, item.atendente);
+      const responsavelNome = responsavelInfo?.nome || item.atendente || '';
+      const responsavelAvatar = responsavelInfo?.foto_url || null;
+      const responsavelId = atendenteId;
+
+      const subtotal =
+        ((item.valor_peca || 0) * (item.qtd_peca || 1)) +
+        ((item.valor_servico || 0) * (item.qtd_servico || 1));
+      const valorPrevisto = subtotal - (item.desconto || 0);
+      const custoPrevisto = Number(custosPorOS[item.id] || 0);
+      const lucroPrevisto = valorPrevisto - custoPrevisto;
+
+      const clienteInfo = item.clientes;
+
+      let tecnicoNome = 'Sem técnico';
+      if (item.tecnico_id && tecnicosDict[item.tecnico_id]) {
+        tecnicoNome = tecnicosDict[item.tecnico_id];
+      } else if (item.tecnico_id) {
+        tecnicoNome = 'Técnico não encontrado';
       }
-    } catch (error) {
-      console.warn('⚠️ Erro ao verificar sessão:', error);
+
+      const statusTecnicoDb = normStatusVal(item.status_tecnico) || '';
+      const statusTecnico = aparelhoSemConserto ? 'SEM REPARO' : statusTecnicoDb;
+
+      return {
+        id: item.id,
+        numero: item.numero_os,
+        cliente: clienteInfo?.nome || 'Sem nome',
+        clienteTelefone: clienteInfo?.telefone ? formatPhoneNumber(clienteInfo.telefone) : '',
+        clienteEmail: clienteInfo?.email || '',
+        aparelho: item.modelo || item.marca || item.categoria || '',
+        aparelhoCategoria: item.categoria || '',
+        aparelhoMarca: item.marca || '',
+        aparelhoImagemUrl: item.aparelho_imagem_url || null,
+        servico: item.servico || '',
+        statusOS: normStatusVal(item.status) || '',
+        statusTecnico,
+        entrada: item.created_at || '',
+        tecnico: tecnicoNome,
+        atendente: item.atendente || '',
+        entrega: entregaCalc,
+        prazoEntrega: item.prazo_entrega || '',
+        garantia: garantiaCalc,
+        valorPeca: item.valor_peca || 0,
+        valorServico: item.valor_servico || 0,
+        desconto: item.desconto || 0,
+        valorTotal:
+          ((item.valor_peca || 0) * (item.qtd_peca || 1)) +
+          ((item.valor_servico || 0) * (item.qtd_servico || 1)),
+        valorComDesconto:
+          ((item.valor_peca || 0) * (item.qtd_peca || 1)) +
+          ((item.valor_servico || 0) * (item.qtd_servico || 1)) -
+          (item.desconto || 0),
+        valorFaturado: valorFaturado,
+        tipo: item.tipo || 'Nova',
+        clienteRecusou: item.cliente_recusou || false,
+        aparelhoSemConserto,
+        foiFaturada:
+          !item.cliente_recusou &&
+          !aparelhoSemConserto &&
+          statusOsConsideradaFechada(item) &&
+          !!vendaOS &&
+          (valorFaturado > 0 || parseValorMonetarioBR(vendaOS?.total) > 0),
+        faturamentoSemVendaVinculada:
+          !item.cliente_recusou &&
+          !aparelhoSemConserto &&
+          statusOsConsideradaFechada(item) &&
+          vendasCarregadas &&
+          !vendaOS,
+        formaPagamento: getFormaPagamento(item, vendaOS),
+        observacao: item.observacao || null,
+        problema_relatado: item.problema_relatado || null,
+        valorPrevisto,
+        custoPrevisto,
+        lucroPrevisto,
+        responsavelId,
+        responsavelNome,
+        responsavelAvatar,
+      };
+    });
+
+  const montarVendasPorOs = (rows: any[], todasVendas: any[]) => {
+    // Índice por nº OS nas observações — evita O(N×M) com findVendaParaOS
+    const vendasPorNumero = new Map<string, any[]>();
+    for (const v of todasVendas) {
+      const num = extrairNumeroOSDaObservacao(v.observacoes);
+      if (!num) continue;
+      const list = vendasPorNumero.get(num) || [];
+      list.push(v);
+      vendasPorNumero.set(num, list);
     }
 
-    // Cache simples - evitar buscar dados se já foram buscados recentemente
-    const now = Date.now();
-    const currentCacheKey = `ordens_${empresaId}`;
-    
-    if (!forceRefresh && 
-        cacheKey === currentCacheKey && 
-        now - lastFetchTime < 30000 && // 30 segundos
-        ordens.length > 0) {
-      setLoading(false);
-      setLoadingOrdens(false);
-      return;
+    const vendasDict: Record<string, any> = {};
+    for (const os of rows) {
+      if (os.cliente_recusou || os.aparelho_sem_conserto) continue;
+      const num = String(os.numero_os ?? '').trim();
+      const candidatos = num ? vendasPorNumero.get(num) : undefined;
+      const vendaOS = candidatos
+        ? (os.cliente_id && candidatos.find((v: any) => v.cliente_id === os.cliente_id)) || candidatos[0]
+        : findVendaParaOS(os, todasVendas);
+      if (vendaOS) vendasDict[os.id] = vendaOS;
     }
+    return vendasDict;
+  };
 
-    setLoadingOrdens(true);
+  const montarTecnicos = (usuarios: any[]) => {
+    const dict: Record<string, string> = {};
+    for (const u of usuarios) {
+      const nome = u.nome || 'Sem nome';
+      dict[u.id] = nome;
+      if (u.auth_user_id) dict[u.auth_user_id] = nome;
+    }
+    return dict;
+  };
+
+  const fetchOrdens = async () => {
+    if (!empresaId?.trim()) return;
+
+    const requisicao = ++requisicaoRef.current;
+    const aindaAtual = () => requisicao === requisicaoRef.current;
+
+    const emCache = cacheOrdens.get(empresaId);
+    setOrdens(emCache || []);
+    setLoadingOrdens(!emCache);
+    setAtualizando(true);
     setError(null);
-    
+
     try {
-      await executeWithRetry(async () => {
-      const baseSelect = `
-        id,
-        numero_os,
-        cliente_id,
-        categoria,
-        marca,
-        modelo,
-        status,
-        status_tecnico,
-        created_at,
-        tecnico_id,
-        data_entrega,
-        prazo_entrega,
-        valor_faturado,
-        valor_peca,
-        valor_servico,
-        qtd_peca,
-        qtd_servico,
-        desconto,
-        servico,
-        tipo,
-        observacao,
-        problema_relatado,
-        atendente,
-        atendente_id,
-        cliente_recusou,
-        vencimento_garantia,
-        aparelho_imagem_url
-      `;
-      const selectComAparelhoSemConserto = `${baseSelect}, aparelho_sem_conserto`;
-      // 1ª página menor = dados chegam mais rápido; depois busca o restante em lotes maiores
-      const FIRST_PAGE_SIZE = 150;
-      const ORDENS_PAGE_SIZE = 1000;
-      const fetchAllOrdens = async (selectFields: string) => {
-        const rows: any[] = [];
-        let from = 0;
-        let pageSize = FIRST_PAGE_SIZE;
-        while (true) {
-          const { data: page, error } = await supabase
-            .from('ordens_servico')
-            .select(selectFields)
-            .eq('empresa_id', empresaId)
-            .order('created_at', { ascending: false })
-            .range(from, from + pageSize - 1);
-          if (error) return { data: rows.length > 0 ? rows : null, error };
-          const items = page || [];
-          rows.push(...items);
-          if (items.length < pageSize) break;
-          from += pageSize;
-          pageSize = ORDENS_PAGE_SIZE;
-        }
-        return { data: rows, error: null };
+      // Nada depende da lista de OS, então tudo começa junto
+      const usuariosPromise = carregarUsuarios(empresaId).catch((e) => {
+        console.warn('⚠️ Erro ao buscar usuários da empresa:', e);
+        return [] as any[];
+      });
+      const vendasPromise = carregarVendas(empresaId).catch((e) => {
+        console.warn('⚠️ Erro ao buscar vendas:', e);
+        return null;
+      });
+      const contasPromise = carregarContasDeOs(empresaId).catch((e) => {
+        console.warn('⚠️ Erro ao buscar custos:', e);
+        return [] as any[];
+      });
+
+      let listaCompleta = false;
+      const mostrarParcial = (rows: any[], usuarios: any[]) => {
+        setOrdens(
+          mapOrdens(rows, montarTecnicos(usuarios), buildResponsaveisLookup(usuarios), {}, {}, false)
+        );
+        setLoadingOrdens(false);
       };
 
-      // Executar query paginada e tratar erros
-      let queryResult: any;
-      try {
-        queryResult = await Promise.race([
-          fetchAllOrdens(selectComAparelhoSemConserto),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('Query timeout - dados demorando muito para carregar')), 60000)
-          )
-        ]);
-      } catch (timeoutError) {
-        throw timeoutError;
-      }
-      
-      let { data, error } = queryResult || { data: null, error: null };
-      const columnMissingAparelhoSemConserto =
-        !!error && typeof error.message === 'string' && error.message.includes('aparelho_sem_conserto');
-      if (columnMissingAparelhoSemConserto) {
-        console.warn('⚠️ Coluna aparelho_sem_conserto ausente neste banco; executando fallback de compatibilidade.');
-        const fallbackResult = await Promise.race([
-          fetchAllOrdens(baseSelect),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('Query timeout - fallback sem aparelho_sem_conserto')), 60000)
-          )
-        ]);
-        data = (fallbackResult as any)?.data ?? [];
-        error = (fallbackResult as any)?.error ?? null;
-      }
-      
-      // Log apenas erros críticos
-      if (error) {
-        console.error('❌ Erro na query de ordens:', error.message || error);
-      }
-      
-      // Tratar erros: NUNCA ignorar erros reais
-      if (error) {
-        // Verificar se o erro tem informações úteis
-        const errorStr = JSON.stringify(error);
-        const hasUsefulInfo = (
-          error.message || 
-          error.code || 
-          error.details ||
-          error.hint ||
-          (errorStr && errorStr !== '{}' && errorStr !== 'null' && errorStr.length > 2)
-        );
-        
-        // Se for um erro real com informações úteis, sempre tratar como erro
-        if (hasUsefulInfo && (error.code || error.message)) {
-          console.error('❌ ERRO REAL na query:', error);
-          // Se não houver dados, parar aqui
-          if (!data || (Array.isArray(data) && data.length === 0)) {
-            addToast('error', `Erro ao carregar ordens: ${error.message || 'Erro desconhecido'}`);
-          setLoadingOrdens(false);
-            setError(error);
-          return;
-          }
-          // Se houver dados mas também erro, logar mas continuar
-          console.warn('⚠️ Erro na query mas temos dados, continuando...');
-        }
-        
-        // Se for erro vazio ou sem informações, ignorar apenas se tiver dados
-        if (!hasUsefulInfo && data && Array.isArray(data) && data.length > 0) {
-          error = null;
-        }
-      }
-      
-      // Garantir que data seja um array válido
-      if (!Array.isArray(data)) {
-        data = data ? [data] : [];
-      }
-      
-      // Processar dados mesmo se estiver vazio (para limpar estado anterior)
-      if (data && data.length > 0) {
-
-        // ✅ OTIMIZADO: Ordenar dados (já vem ordenado do banco, mas garantir)
-        data.sort((a: any, b: any) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-        
-        // ✅ OTIMIZADO: Buscar dados relacionados em paralelo para reduzir tempo total
-        const clienteIds = [...new Set(data.filter((item: any) => item.cliente_id).map((item: any) => item.cliente_id))];
-        const tecnicoIds = [...new Set(
-          data
-            .filter((item: any) => item.tecnico_id && item.tecnico_id !== null && item.tecnico_id !== undefined)
-            .map((item: any) => String(item.tecnico_id))
-        )] as string[];
-
-        // Usuários da empresa: resolve foto por atendente_id, auth_user_id ou nome (muitas OS só têm `atendente` em texto)
-        // ✅ Executar todas as queries de relacionamento em paralelo (em lotes — evita falha do .in() com muitos IDs)
-        const fetchClientesBatched = async (ids: string[]) => {
-          if (ids.length === 0) return [] as any[];
-          const parts = await Promise.all(
-            chunkArray(ids, SUPABASE_IN_CHUNK_SIZE).map(async (chunk) => {
-              const { data, error } = await supabase
-                .from('clientes')
-                .select('id, nome, telefone, email')
-                .in('id', chunk);
-              if (error) throw error;
-              return data || [];
-            })
-          );
-          return parts.flat();
-        };
-
-        const fetchTecnicosBatched = async (ids: string[]) => {
-          if (ids.length === 0) return [] as any[];
-          const parts = await Promise.all(
-            chunkArray(ids, SUPABASE_IN_CHUNK_SIZE).map(async (chunk) => {
-              const [idRes, authRes] = await Promise.all([
-                supabase.from('usuarios').select('id, nome, auth_user_id').in('id', chunk),
-                supabase.from('usuarios').select('id, nome, auth_user_id').in('auth_user_id', chunk),
-              ]);
-              if (idRes.error) throw idRes.error;
-              if (authRes.error) throw authRes.error;
-              return { byId: idRes.data || [], byAuth: authRes.data || [] };
-            })
-          );
-          const byId = parts.flatMap((p) => p.byId);
-          const byAuth = parts.flatMap((p) => p.byAuth);
-          const seen = new Set(byId.map((u: any) => u.id));
-          return [...byId, ...byAuth.filter((u: any) => !seen.has(u.id))];
-        };
-
-        const tecnicosPromise = tecnicoIds.length > 0 ? fetchTecnicosBatched(tecnicoIds) : Promise.resolve([]);
-
-        const [clientesResult, tecnicosResult, usuariosEmpresaResult] = await Promise.allSettled([
-          clienteIds.length > 0 ? fetchClientesBatched(clienteIds as string[]) : Promise.resolve([]),
-          tecnicosPromise,
-          supabase
-            .from('usuarios')
-            .select('id, nome, foto_url, auth_user_id')
-            .eq('empresa_id', empresaId),
-        ]);
-
-        // Processar resultados
-        let clientesDict: Record<string, { nome: string; telefone: string; email: string }> = {};
-        if (clientesResult.status === 'fulfilled') {
-          const clientesData = clientesResult.value as any[];
-          clientesDict = clientesData.reduce((acc: Record<string, { nome: string; telefone: string; email: string }>, cliente: any) => {
-            acc[cliente.id] = { 
-              nome: cliente.nome || '', 
-              telefone: cliente.telefone || '', 
-              email: cliente.email || '' 
-            };
-            return acc;
-          }, {} as Record<string, { nome: string; telefone: string; email: string }>);
-        } else {
-          console.error('❌ Erro ao buscar clientes das ordens:', clientesResult.reason);
-        }
-
-        let tecnicosDict: Record<string, string> = {};
-        if (tecnicosResult.status === 'fulfilled') {
-          const tecnicosData = tecnicosResult.value as any[];
-          const nomeTecnico = (t: any) => t.nome || 'Sem nome';
-          tecnicosDict = tecnicosData.reduce((acc: Record<string, string>, tecnico: any) => {
-            acc[tecnico.id] = nomeTecnico(tecnico);
-            if (tecnico.auth_user_id) acc[tecnico.auth_user_id] = nomeTecnico(tecnico);
-            return acc;
-          }, {} as Record<string, string>);
-        }
-
-        let responsaveisLookup = buildResponsaveisLookup([]);
-        if (usuariosEmpresaResult.status === 'fulfilled') {
-          const usuariosPayload = usuariosEmpresaResult.value as { data?: any[]; error?: unknown };
-          if (usuariosPayload?.error) {
-            console.error('❌ Erro ao buscar usuários da empresa:', usuariosPayload.error);
-          } else {
-            responsaveisLookup = buildResponsaveisLookup(usuariosPayload?.data || []);
-          }
-        } else {
-          console.error('❌ Erro ao buscar usuários da empresa:', usuariosEmpresaResult.reason);
-        }
-
-        const mapOrdens = (
-          rows: any[],
-          vendasDict: Record<string, any>,
-          custosPorOS: Record<string, number>
-        ) =>
-          rows.map((item: any) => {
-            const valorFaturado = parseValorMonetarioBR(item.valor_faturado);
-            const vendaOS = vendasDict[item.id];
-            const aparelhoSemConserto = inferirAparelhoSemConsertoOs(item, !!vendaOS);
-
-            const entregaCalc = item.data_entrega
-              ? item.data_entrega
-              : estimarDataEntregaDeGarantia(item.vencimento_garantia);
-            const garantiaCalc = resolverVencimentoGarantiaOs({
-              ...item,
-              aparelho_sem_conserto: aparelhoSemConserto,
-            });
-
-            const atendenteId = item.atendente_id || null;
-            const responsavelInfo = resolveResponsavel(responsaveisLookup, atendenteId, item.atendente);
-            const responsavelNome = responsavelInfo?.nome || item.atendente || '';
-            const responsavelAvatar = responsavelInfo?.foto_url || null;
-            const responsavelId = atendenteId;
-
-            const subtotal =
-              ((item.valor_peca || 0) * (item.qtd_peca || 1)) +
-              ((item.valor_servico || 0) * (item.qtd_servico || 1));
-            const valorPrevisto = subtotal - (item.desconto || 0);
-            const custoPrevisto = Number(custosPorOS[item.id] || 0);
-            const lucroPrevisto = valorPrevisto - custoPrevisto;
-
-            const clienteInfo = item.cliente_id ? clientesDict[item.cliente_id] : null;
-
-            let tecnicoNome = 'Sem técnico';
-            if (item.tecnico_id && tecnicosDict[item.tecnico_id]) {
-              tecnicoNome = tecnicosDict[item.tecnico_id];
-            } else if (item.tecnico_id) {
-              tecnicoNome = 'Técnico não encontrado';
-            }
-
-            const statusTecnicoDb = normStatusVal(item.status_tecnico) || '';
-            const statusTecnico = aparelhoSemConserto ? 'SEM REPARO' : statusTecnicoDb;
-
-            return {
-              id: item.id,
-              numero: item.numero_os,
-              cliente: clienteInfo?.nome || 'Sem nome',
-              clienteTelefone: clienteInfo?.telefone ? formatPhoneNumber(clienteInfo.telefone) : '',
-              clienteEmail: clienteInfo?.email || '',
-              aparelho: item.modelo || item.marca || item.categoria || '',
-              aparelhoCategoria: item.categoria || '',
-              aparelhoMarca: item.marca || '',
-              aparelhoImagemUrl: item.aparelho_imagem_url || null,
-              servico: item.servico || '',
-              statusOS: normStatusVal(item.status) || '',
-              statusTecnico,
-              entrada: item.created_at || '',
-              tecnico: tecnicoNome,
-              atendente: item.atendente || '',
-              entrega: entregaCalc,
-              prazoEntrega: item.prazo_entrega || '',
-              garantia: garantiaCalc,
-              valorPeca: item.valor_peca || 0,
-              valorServico: item.valor_servico || 0,
-              desconto: item.desconto || 0,
-              valorTotal:
-                ((item.valor_peca || 0) * (item.qtd_peca || 1)) +
-                ((item.valor_servico || 0) * (item.qtd_servico || 1)),
-              valorComDesconto:
-                ((item.valor_peca || 0) * (item.qtd_peca || 1)) +
-                ((item.valor_servico || 0) * (item.qtd_servico || 1)) -
-                (item.desconto || 0),
-              valorFaturado: valorFaturado,
-              tipo: item.tipo || 'Nova',
-              clienteRecusou: item.cliente_recusou || false,
-              aparelhoSemConserto,
-              foiFaturada:
-                !item.cliente_recusou &&
-                !aparelhoSemConserto &&
-                statusOsConsideradaFechada(item) &&
-                !!vendaOS &&
-                (valorFaturado > 0 || parseValorMonetarioBR(vendaOS?.total) > 0),
-              faturamentoSemVendaVinculada:
-                !item.cliente_recusou &&
-                !aparelhoSemConserto &&
-                statusOsConsideradaFechada(item) &&
-                !vendaOS,
-              formaPagamento: getFormaPagamento(item, vendaOS),
-              observacao: item.observacao || null,
-              problema_relatado: item.problema_relatado || null,
-              valorPrevisto,
-              custoPrevisto,
-              lucroPrevisto,
-              responsavelId,
-              responsavelNome,
-              responsavelAvatar,
-            };
-          });
-
-        // 1ª pintura: libera a lista sem esperar vendas/contas (maior gargalo)
-        const mappedRapido = mapOrdens(data, {}, {});
-        setOrdens(mappedRapido);
-        setTotalOS(mappedRapido.length);
-        {
-          const hoje = new Date();
-          const inicioMes = new Date(hoje.getFullYear(), hoje.getMonth(), 1);
-          const retornosMes = mappedRapido.filter(
-            (o: any) => o.tipo === 'Retorno' && new Date(o.entrada) >= inicioMes
-          ).length;
-          setPercentualRetornos(
-            mappedRapido.length > 0 ? Math.round((retornosMes / mappedRapido.length) * 100) : 0
-          );
-        }
-        setLoadingOrdens(false);
-        setLoading(false);
-
-        // 2ª fase (background): faturamento / custos — atualiza a lista sem bloquear o skeleton
-        const vendasDict: Record<string, any> = {};
-        const custosPorOS: Record<string, number> = {};
-        const osIds = data.map((d: any) => d.id);
-        const precisaBuscarVendas = data.some(
-          (os: any) => !os.cliente_recusou && !os.aparelho_sem_conserto
-        );
-
-        if (precisaBuscarVendas) {
-          try {
-            const fetchContasPagarBatched = async (ids: string[]) => {
-              const parts = await Promise.all(
-                chunkArray(ids, SUPABASE_IN_CHUNK_SIZE).map(async (chunk) => {
-                  const { data: contas, error } = await supabase
-                    .from('contas_pagar')
-                    .select('id, os_id, valor, status, tipo')
-                    .eq('empresa_id', empresaId)
-                    .in('os_id', chunk);
-                  if (error) throw error;
-                  return contas || [];
-                })
-              );
-              return parts.flat();
-            };
-
-            const [vendasResult, contasResult] = await Promise.allSettled([
-              supabase
-                .from('vendas')
-                .select('id, cliente_id, forma_pagamento, total, status, observacoes, data_venda')
-                .eq('empresa_id', empresaId)
-                .order('data_venda', { ascending: false })
-                .limit(2000),
-              fetchContasPagarBatched(osIds),
-            ]);
-
-            if (vendasResult.status === 'fulfilled' && vendasResult.value.data) {
-              const todasVendas = vendasResult.value.data;
-              // Índice por nº OS nas observações — evita O(N×M) com findVendaParaOS
-              const vendasPorNumero = new Map<string, any[]>();
-              for (const v of todasVendas) {
-                const num = extrairNumeroOSDaObservacao(v.observacoes);
-                if (!num) continue;
-                const list = vendasPorNumero.get(num) || [];
-                list.push(v);
-                vendasPorNumero.set(num, list);
-              }
-
-              data.forEach((os: any) => {
-                if (os.cliente_recusou || os.aparelho_sem_conserto) return;
-                const num = String(os.numero_os ?? '').trim();
-                let vendaOS: any | undefined;
-                if (num && vendasPorNumero.has(num)) {
-                  const candidatos = vendasPorNumero.get(num)!;
-                  vendaOS =
-                    (os.cliente_id && candidatos.find((v: any) => v.cliente_id === os.cliente_id)) ||
-                    candidatos[0];
-                } else {
-                  vendaOS = findVendaParaOS(os, todasVendas);
-                }
-                if (vendaOS) {
-                  vendasDict[os.id] = {
-                    id: vendaOS.id,
-                    forma_pagamento: vendaOS.forma_pagamento,
-                    total: vendaOS.total,
-                    status: vendaOS.status,
-                  };
-                }
-              });
-            }
-
-            if (contasResult.status === 'fulfilled') {
-              (contasResult.value || []).forEach((c: any) => {
-                const valor = Number(c.valor || 0);
-                if (!custosPorOS[c.os_id]) custosPorOS[c.os_id] = 0;
-                custosPorOS[c.os_id] += valor;
-              });
-            }
-
-            if (Object.keys(vendasDict).length > 0 || Object.keys(custosPorOS).length > 0) {
-              setOrdens(mapOrdens(data, vendasDict, custosPorOS));
-            }
-          } catch (e) {
-            console.warn('⚠️ Erro ao buscar vendas/contas:', e);
-          }
-        }
-      } else {
-        // Se não houver dados, limpar ordens e métricas
-        setOrdens([]);
-        setTotalOS(0);
-        setPercentualRetornos(0);
-      }
-      
-      // Atualizar cache
-      setLastFetchTime(now);
-      setCacheKey(currentCacheKey);
+      const rows = await carregarOrdens(empresaId, (primeiras) => {
+        if (emCache) return;
+        usuariosPromise.then((usuarios) => {
+          if (aindaAtual() && !listaCompleta) mostrarParcial(primeiras, usuarios);
+        });
       });
-      
-    } catch (error) {
-      setError(error);
-      console.error('Erro ao carregar ordens:', error);
-      
-      if (error instanceof Error) {
-        if (error.message.includes('timeout')) {
-          console.warn('⚠️ Timeout detectado - tentando refrescar sessão...');
-          // Tentar refrescar sessão e recarregar automaticamente
-          try {
-            await supabase.auth.refreshSession();
-            setTimeout(() => {
-              fetchOrdens(true); // Tentar novamente após refresh
-            }, 1000);
-          } catch (refreshError) {
-            console.error('❌ Falha ao refrescar sessão:', refreshError);
-            addToast('error', 'Problema de conexão. Clique em "Tentar novamente" ou recarregue a página.');
-          }
-        } else if (error.message.includes('conectar com o servidor')) {
-          addToast('error', 'Problema de conexão com servidor. Verificando...');
-          // Tentar refrescar sessão automaticamente
-          setTimeout(async () => {
-            try {
-              await supabase.auth.refreshSession();
-              fetchOrdens(true);
-            } catch (e) {
-              console.error('Falha na reconexão:', e);
-            }
-          }, 2000);
-        } else {
-          addToast('error', 'Erro ao carregar ordens. Tente novamente.');
-        }
-      } else {
-        console.warn('⚠️ Erro desconhecido:', error);
-        addToast('error', 'Erro inesperado. Tente recarregar a página.');
-      }
+      const usuarios = await usuariosPromise;
+      listaCompleta = true;
+      if (!aindaAtual()) return;
+      if (!emCache) mostrarParcial(rows, usuarios);
+
+      const conhecidos = montarTecnicos(usuarios);
+      const faltando = [
+        ...new Set(rows.map((r: any) => r.tecnico_id).filter((id: any) => id && !conhecidos[id]).map(String)),
+      ] as string[];
+      const [todasVendas, contas, extras] = await Promise.all([
+        vendasPromise,
+        contasPromise,
+        carregarUsuariosPorId(faltando).catch(() => [] as any[]),
+      ]);
+      if (!aindaAtual()) return;
+
+      const custosPorOS: Record<string, number> = {};
+      for (const c of contas) custosPorOS[c.os_id] = (custosPorOS[c.os_id] || 0) + Number(c.valor || 0);
+
+      const completas = mapOrdens(
+        rows,
+        { ...montarTecnicos(extras), ...conhecidos },
+        buildResponsaveisLookup(usuarios),
+        montarVendasPorOs(rows, todasVendas || []),
+        custosPorOS,
+        todasVendas !== null
+      );
+      cacheOrdens.set(empresaId, completas);
+      setOrdens(completas);
+    } catch (e) {
+      if (!aindaAtual()) return;
+      console.error('Erro ao carregar ordens:', e);
+      setError(e);
+      addToast('error', 'Erro ao carregar ordens. Tente novamente.');
     } finally {
-      setLoadingOrdens(false);
-      setLoading(false);
+      if (aindaAtual()) {
+        setLoadingOrdens(false);
+        setAtualizando(false);
+      }
     }
   };
 
-  const handleRetry = useCallback(async () => {
-    setError(null);
-    await manualRetry(() => fetchOrdens(true));
-  }, [manualRetry]);
+  const handleRetry = () => {
+    void fetchOrdens();
+  };
 
   const handleStatusChange = (ordemId: string, newStatus: string, newStatusTecnico: string) => {
     setOrdens(prevOrdens => 
@@ -1012,17 +711,6 @@ export default function ListaOrdensPage() {
       return;
     }
 
-    // ✅ REFRESH AUTOMÁTICO: Refrescar sessão se necessário
-    try {
-      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-      if (sessionError || !sessionData.session) {
-        await supabase.auth.refreshSession();
-      }
-    } catch (error) {
-      console.warn('⚠️ Erro ao verificar sessão para técnicos:', error);
-    }
-
-    setLoadingTecnicos(true);
     try {
       // ✅ MODO SILENCIOSO: Não mostrar erro se falhar após inatividade
       const { data, error } = await Promise.race([
@@ -1051,58 +739,19 @@ export default function ListaOrdensPage() {
       console.warn('⚠️ Timeout ao carregar técnicos (modo silencioso):', error);
       // Falha silenciosa - não mostrar erro ao usuário
       setTecnicos([]); // Lista vazia como fallback
-    } finally {
-      setLoadingTecnicos(false);
     }
   };
 
 
-  // ✅ OTIMIZADO: useEffect simplificado para evitar loops
   useEffect(() => {
-    if (!empresaId?.trim()) {
-      console.warn('EmpresaId não disponível - aguardando...');
-      return;
-    }
-
-    let isMounted = true;
-    setLoadingOrdens(true);
-
-    const loadData = async () => {
-      try {
-        await Promise.all([
-          fetchOrdens(),
-          fetchTecnicos()
-        ]);
-      } catch (error) {
-        if (isMounted) {
-          console.error('Erro ao carregar dados:', error);
-          addToast('error', 'Erro ao carregar dados. Tente recarregar a página.');
-        }
-      }
-    };
-
-    // Carrega imediatamente — delay artificial só atrasa a 1ª pintura
-    loadData();
-
+    if (!empresaId?.trim()) return;
+    void fetchOrdens();
+    void fetchTecnicos();
     return () => {
-      isMounted = false;
+      // Descarta respostas que chegarem depois de sair da página
+      requisicaoRef.current++;
     };
-  }, [empresaId, addToast]); // Dependências mínimas
-
-  // ✅ TIMEOUT DE SEGURANÇA: Evitar loading infinito
-  useEffect(() => {
-    if (!loading) return;
-
-    const loadingTimeout = setTimeout(() => {
-      console.warn('⚠️ Loading timeout - resetando estados');
-      setLoading(false);
-      setLoadingOrdens(false);
-      setLoadingTecnicos(false);
-      addToast('warning', 'Carregamento demorou muito. Tente atualizar a página.');
-    }, 15000); // 15 segundos - mais conservador
-
-    return () => clearTimeout(loadingTimeout);
-  }, [loading, addToast]);
+  }, [empresaId]);
 
   // Filtros e busca
   const filteredOrdens = useMemo(() => {
@@ -1289,23 +938,13 @@ export default function ListaOrdensPage() {
       <AuthGuardFinal>
         <MenuLayout>
           <OSFullPageSkeleton />
-          {retryState.isRetrying && (
-            <div className="fixed bottom-4 right-4 bg-blue-100 dark:bg-blue-900/50 border border-blue-200 dark:border-blue-700 rounded-lg p-4 shadow-lg">
-              <div className="flex items-center space-x-2">
-                <div className="w-4 h-4 border-2 border-blue-600 border-t-transparent rounded-full animate-spin"></div>
-                <span className="text-blue-700 font-medium">
-                  Tentativa {retryState.currentAttempt} de 3...
-                </span>
-              </div>
-            </div>
-          )}
         </MenuLayout>
       </AuthGuardFinal>
     );
   }
 
   // Estado de erro
-  if (error && !loading) {
+  if (error && ordens.length === 0) {
     return (
       <AuthGuardFinal>
         <MenuLayout>
@@ -1320,14 +959,9 @@ export default function ListaOrdensPage() {
               <p className="text-gray-600 mb-4">
                 Verifique sua conexão e tente novamente
               </p>
-              {retryState.isRetrying && (
-                <p className="text-blue-600 text-sm mb-4">
-                  Tentativa {retryState.currentAttempt} de 3...
-                </p>
-              )}
-              <Button onClick={handleRetry} disabled={retryState.isRetrying}>
-                <FiRefreshCw className={`w-4 h-4 mr-2 ${retryState.isRetrying ? 'animate-spin' : ''}`} />
-                {retryState.isRetrying ? 'Tentando...' : 'Tentar novamente'}
+              <Button onClick={handleRetry}>
+                <FiRefreshCw className="w-4 h-4 mr-2" />
+                Tentar novamente
               </Button>
             </div>
           </div>
@@ -1338,8 +972,9 @@ export default function ListaOrdensPage() {
 
   const hoje = new Date();
   const inicioMes = new Date(hoje.getFullYear(), hoje.getMonth(), 1);
-  const inicioSemana = new Date(hoje.setDate(hoje.getDate() - hoje.getDay()));
-  const mesAnterior = new Date(hoje.getFullYear(), hoje.getMonth(), 1);
+  const totalOS = ordens.length;
+  const retornosMes = ordens.filter((o) => o.tipo === 'Retorno' && new Date(o.entrada) >= inicioMes).length;
+  const percentualRetornos = totalOS > 0 ? Math.round((retornosMes / totalOS) * 100) : 0;
 
   // Calcular métricas diárias
   const hojeAgora = new Date();
@@ -1714,10 +1349,10 @@ export default function ListaOrdensPage() {
               <span>
                 {filteredOrdens.length} de {ordens.length} ordens encontradas
               </span>
-              {loading && (
+              {atualizando && (
                 <div className="flex items-center gap-2">
                   <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-gray-900 dark:border-zinc-100"></div>
-                  <span>Carregando...</span>
+                  <span>Atualizando...</span>
                 </div>
               )}
           </div>
@@ -1858,7 +1493,7 @@ export default function ListaOrdensPage() {
                     <td className="px-1.5 py-1.5 align-middle overflow-hidden">
                       <div className="flex items-center gap-1 min-w-0">
                         {os.aparelhoImagemUrl && (
-                          <img src={os.aparelhoImagemUrl} alt="" className="w-6 h-6 object-contain rounded bg-gray-50 flex-shrink-0" />
+                          <img src={os.aparelhoImagemUrl} alt="" loading="lazy" decoding="async" className="w-6 h-6 object-contain rounded bg-gray-50 flex-shrink-0" />
                         )}
                         <div className="min-w-0 overflow-hidden">
                           <div className="text-xs font-medium text-gray-900 dark:text-zinc-100 truncate whitespace-nowrap" title={os.aparelho || undefined}>
@@ -2098,7 +1733,7 @@ export default function ListaOrdensPage() {
           </div>
 
           {/* Estado vazio */}
-            {!loading && paginated.length === 0 && (
+            {!atualizando && paginated.length === 0 && (
               <div className="text-center py-12">
                 <FiAlertCircle className="w-12 h-12 text-gray-400 dark:text-zinc-500 mx-auto mb-4" />
                 <h3 className="text-lg font-medium text-gray-900 dark:text-zinc-100 mb-2">Nenhuma ordem encontrada</h3>
