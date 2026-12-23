@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import MenuLayout from '@/components/MenuLayout';
+import ClienteSearch, { montarEnderecoCliente, type ClienteBuscado } from '@/components/ClienteSearch';
 import ProdutoServicoSearch from '@/components/ProdutoServicoSearch';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/hooks/useToast';
@@ -135,6 +136,14 @@ export default function NovoOrcamentoPage() {
         tipo: item.tipo,
       },
     ]);
+  };
+
+  const onSelectCliente = (c: ClienteBuscado) => {
+    setClienteNome(c.nome || '');
+    setClienteTelefone(c.celular || c.telefone || '');
+    setClienteEmail(c.email || '');
+    setClienteDocumento(c.documento || '');
+    setClienteEndereco(montarEnderecoCliente(c));
   };
 
   const atualizarLinha = (id: string, patch: Partial<LinhaOrc>) => {
@@ -433,9 +442,10 @@ export default function NovoOrcamentoPage() {
                 Dados do cliente
               </h2>
               <p className="text-xs text-gray-600 dark:text-zinc-400 mt-1 mb-3">
-                Preencha aqui para quem é este orçamento (aparecem no documento impresso e no PDF).
+                Busque um cliente cadastrado ou preencha os dados (aparecem no documento impresso e no PDF).
               </p>
               <div className="space-y-3">
+                <ClienteSearch empresaId={empresaData?.id} onSelect={onSelectCliente} />
                 <div>
                   <label className="block text-xs font-medium text-gray-700 dark:text-zinc-300 mb-1">Nome ou razão social</label>
                   <input
